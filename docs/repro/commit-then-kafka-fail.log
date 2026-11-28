@@ -1,0 +1,49 @@
+
+[17:07:52] ===== 1. 정상 상태: 주문 1건 생성 =====
+{"orderId":5}
+HTTP 201 (0.007531s)
+[17:07:53] DB:
++----+----------------------------+------------+----------+
+| id | created_at                 | product_id | quantity |
++----+----------------------------+------------+----------+
+|  5 | 2026-11-28 17:07:52.769693 |        100 |        1 |
++----+----------------------------+------------+----------+
+[17:07:53] Kafka (key=5):
+5 | {"orderId":5,"productId":100,"quantity":1,"createdAt":"2026-11-28T17:07:52.76969343"}
+
+[17:07:59] ===== 2. Kafka 브로커 중지 =====
+[17:08:00] outbox-kafka stopped
+
+[17:08:00] ===== 3. 브로커가 내려간 상태에서 주문 생성 =====
+{"orderId":6}
+HTTP 201 (0.005847s)
+[17:08:00] -> API 는 성공(201) 응답, orderId=6
+[17:08:00] DB (커밋됨):
++----+----------------------------+------------+----------+
+| id | created_at                 | product_id | quantity |
++----+----------------------------+------------+----------+
+|  6 | 2026-11-28 17:08:00.674817 |        200 |        1 |
++----+----------------------------+------------+----------+
+
+[17:08:00] ===== 4. 프로듀서 delivery.timeout.ms(120s) 경과 대기 -> 앱 로그 확인 =====
+[17:10:01] 앱 로그:
+2026-11-28T17:10:00.678+09:00 ERROR 1 --- [outbox-pattern] [tern-producer-1] o.s.k.support.LoggingProducerListener    : Exception thrown when sending a message with key='6' and payload='{"orderId":6,"productId":200,"quantity":1,"createdAt":"2026-11-28T17:08:00.674817043"}' to topic order.created:
+
+org.apache.kafka.common.errors.TimeoutException: Expiring 1 record(s) for order.created-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received yet.
+
+
+[17:10:01] ===== 5. Kafka 재기동 후 토픽 확인 =====
+[17:10:13] outbox-kafka healthy
+[17:10:19] 토픽 end offset: 5
+[17:10:19] Kafka (key=6):
+[17:10:25] (없음) -> orderId=6 의 이벤트는 유실됨
+
+[17:10:25] ===== 결과 =====
++----+------------+----------------------------+
+| id | product_id | created_at                 |
++----+------------+----------------------------+
+|  5 |        100 | 2026-11-28 17:07:52.769693 |
+|  6 |        200 | 2026-11-28 17:08:00.674817 |
++----+------------+----------------------------+
+[17:10:25] orderId=5 : DB O / Kafka O
+[17:10:25] orderId=6 : DB O / Kafka X
