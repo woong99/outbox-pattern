@@ -64,6 +64,34 @@ services:
       timeout: 10s
       retries: 10
 
+  connect:
+    # v4: Kafka Connect + Debezium. MySQL binlog 에서 outbox_event_v4 INSERT 를 읽어 Kafka 로 발행
+    # 커넥터 등록: ./infra/debezium/register-v4-connector.sh
+    image: quay.io/debezium/connect:3.6.3.Final
+    container_name: outbox-connect
+    environment:
+      BOOTSTRAP_SERVERS: kafka:29092
+      GROUP_ID: outbox-connect
+      CONFIG_STORAGE_TOPIC: connect_configs
+      OFFSET_STORAGE_TOPIC: connect_offsets
+      STATUS_STORAGE_TOPIC: connect_statuses
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1
+      TZ: Asia/Seoul
+    ports:
+      - "127.0.0.1:8083:8083"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf localhost:8083/connectors > /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
 volumes:
   mysql-data:
   kafka-data:
