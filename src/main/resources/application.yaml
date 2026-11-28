@@ -21,3 +21,10 @@ spring:
 outbox:
   relay:
     fixed-delay-ms: 1000
+  v3:
+    immediate:
+      threads: 8
+      queue-capacity: 10000
+    fallback:
+      fixed-delay-ms: 1000
+      grace-ms: 5000
