@@ -1,49 +1,50 @@
 
-[17:07:52] ===== 1. 정상 상태: 주문 1건 생성 =====
-{"orderId":5}
-HTTP 201 (0.007531s)
-[17:07:53] DB:
+[17:31:37] ===== 1. 정상 상태: 주문 1건 생성 =====
+{"orderId":15}
+HTTP 201 (0.006655s)
+[17:31:38] DB:
 +----+----------------------------+------------+----------+
 | id | created_at                 | product_id | quantity |
 +----+----------------------------+------------+----------+
-|  5 | 2026-11-28 17:07:52.769693 |        100 |        1 |
+| 15 | 2026-11-28 17:31:37.372729 |        100 |        1 |
 +----+----------------------------+------------+----------+
-[17:07:53] Kafka (key=5):
-5 | {"orderId":5,"productId":100,"quantity":1,"createdAt":"2026-11-28T17:07:52.76969343"}
+[17:31:38] Kafka (key=15):
+15 | {"orderId":15,"productId":100,"quantity":1,"createdAt":"2026-11-28T17:31:37.372729192"}
 
-[17:07:59] ===== 2. Kafka 브로커 중지 =====
-[17:08:00] outbox-kafka stopped
+[17:31:44] ===== 2. Kafka 네트워크 분리 =====
+[17:31:44] outbox-kafka disconnected from outbox-pattern_default
 
-[17:08:00] ===== 3. 브로커가 내려간 상태에서 주문 생성 =====
-{"orderId":6}
-HTTP 201 (0.005847s)
-[17:08:00] -> API 는 성공(201) 응답, orderId=6
-[17:08:00] DB (커밋됨):
+[17:31:44] ===== 3. 브로커가 응답하지 않는 상태에서 주문 생성 =====
+{"orderId":16}
+HTTP 201 (0.005183s)
+[17:31:44] -> API 는 성공(201) 응답, orderId=16
+[17:31:44] DB (커밋됨):
 +----+----------------------------+------------+----------+
 | id | created_at                 | product_id | quantity |
 +----+----------------------------+------------+----------+
-|  6 | 2026-11-28 17:08:00.674817 |        200 |        1 |
+| 16 | 2026-11-28 17:31:44.726870 |        200 |        1 |
 +----+----------------------------+------------+----------+
 
-[17:08:00] ===== 4. 프로듀서 delivery.timeout.ms(120s) 경과 대기 -> 앱 로그 확인 =====
-[17:10:01] 앱 로그:
-2026-11-28T17:10:00.678+09:00 ERROR 1 --- [outbox-pattern] [tern-producer-1] o.s.k.support.LoggingProducerListener    : Exception thrown when sending a message with key='6' and payload='{"orderId":6,"productId":200,"quantity":1,"createdAt":"2026-11-28T17:08:00.674817043"}' to topic order.created:
+[17:31:44] ===== 4. 프로듀서 delivery.timeout.ms(120s) 경과 대기 -> 앱 로그 확인 =====
+[17:33:45] 앱 로그:
+2026-11-28T17:33:44.729+09:00 ERROR 1 --- [outbox-pattern] [tern-producer-1] o.s.k.support.LoggingProducerListener    : Exception thrown when sending a message with key='16' and payload='{"orderId":16,"productId":200,"quantity":1,"createdAt":"2026-11-28T17:31:44.726870325"}' to topic order.created:
 
-org.apache.kafka.common.errors.TimeoutException: Expiring 1 record(s) for order.created-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received yet.
+org.apache.kafka.common.errors.TimeoutException: Expiring 1 record(s) for order.created-0:120001 ms has passed since batch creation. The request has not been sent, or no server response has been received yet.
 
 
-[17:10:01] ===== 5. Kafka 재기동 후 토픽 확인 =====
-[17:10:13] outbox-kafka healthy
-[17:10:19] 토픽 end offset: 5
-[17:10:19] Kafka (key=6):
-[17:10:25] (없음) -> orderId=6 의 이벤트는 유실됨
+[17:33:45] ===== 5. 네트워크 복구 후 토픽 확인 =====
+[17:33:45] outbox-kafka reconnected
+[17:33:45] outbox-kafka healthy
+[17:33:51] 토픽 end offset: 13
+[17:33:51] Kafka (key=16):
+[17:33:57] (없음) -> orderId=16 의 이벤트는 유실됨
 
-[17:10:25] ===== 결과 =====
+[17:33:57] ===== 결과 =====
 +----+------------+----------------------------+
 | id | product_id | created_at                 |
 +----+------------+----------------------------+
-|  5 |        100 | 2026-11-28 17:07:52.769693 |
-|  6 |        200 | 2026-11-28 17:08:00.674817 |
+| 15 |        100 | 2026-11-28 17:31:37.372729 |
+| 16 |        200 | 2026-11-28 17:31:44.726870 |
 +----+------------+----------------------------+
-[17:10:25] orderId=5 : DB O / Kafka O
-[17:10:25] orderId=6 : DB O / Kafka X
+[17:33:57] orderId=15 : DB O / Kafka O
+[17:33:57] orderId=16 : DB O / Kafka X
