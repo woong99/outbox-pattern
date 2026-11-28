@@ -1,0 +1,29 @@
+# RATE=200/s DURATION=60s publisher=Debezium MySQL connector (binlog), tasks.max=1
+# start 2026-11-28 18:20:17, outbox_event_v4 id > 211, order.created offset >= 24437
+
+time     elapsed  created published  pending      pub/s     lag(s)
+18:20:23      5s     1206      1059      147      211.8        0.8
+18:20:29     11s     2439      2313      126      209.0        0.7
+18:20:35     17s     3671      3565      106      208.7        0.6
+18:20:41     23s     4906      4768      138      200.5        0.7
+18:20:48     29s     6137      5970      167      200.3        0.9
+18:20:54     36s     7375      7273      102      186.1        0.6
+18:21:00     42s     8613      8475      138      200.3        0.7
+18:21:06     48s     9850      9678      172      200.5        0.9
+18:21:12     54s    11089     10980      109      217.0        0.6
+18:21:19     60s    12000     12000        0      170.0          0  <- 부하 종료
+
+# k6 summary
+  checks_total.......: 12000   199.998716/s
+  checks_succeeded...: 100.00% 12000 out of 12000
+  checks_failed......: 0.00%   0 out of 12000
+  http_req_duration..............: avg=1.52ms p(95)=2.16ms p(99)=3.03ms max=9.39ms
+  http_req_failed................: 0.00%  0 out of 12000
+  http_reqs......................: 12000  199.998716/s
+  iterations.....................: 12000  199.998716/s
+
+# 부하 60s 동안 생성 12000건, 부하 종료 후 backlog 소진까지 0s (총 62s)
+
+# 메시지별 발행 지연 (레코드 timestamp - 이벤트 createdAt, ms) / 중복
+#   레코드 timestamp = Connect 가 binlog 이벤트로 레코드를 만든 시각 (브로커 기록 시각이 아님)
+  messages=12000 avg=1.2ms p50=1ms p95=2ms p99=2ms max=9ms duplicate_keys=0
