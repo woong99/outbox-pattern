@@ -7,11 +7,13 @@
 | v1 | `POST /v1/orders` | DB 저장 + Kafka 직접 발행 (dual write) |
 | v2 | `POST /v2/orders` | Transactional Outbox + 스케줄러 폴링 릴레이 |
 | v3 | `POST /v3/orders` | Transactional Outbox + 커밋 직후 즉시 발행(AFTER_COMMIT) + 실패분 폴백 스케줄러 |
+| v4 | `POST /v4/orders` | Transactional Outbox + CDC (Debezium이 MySQL binlog를 읽어 발행) |
 
 ## 실행 환경
 
 - Spring Boot 4.2 / Kotlin / Java 25
 - MySQL 8.4, Kafka 4.1 (KRaft 단일 노드), `docker-compose.yml`로 실행
+- (v4) Kafka Connect + Debezium 3.6.3 (`quay.io/debezium/connect:3.6.3.Final`)
 - 토픽: `order.created` (파티션 1)
 
 ```bash
@@ -544,3 +546,179 @@ CDC는 binlog 순서 그대로 발행해서 순서와 처리량 면에서 가장
 - v3는 outbox의 "유실 없음"을 유지하면서 **평상시 발행 지연을 1초에서 수 ms로, 처리량을 초당 약 60건에서 유입량 수준으로** 끌어올렸다. 같은 부하에서 v2는 8,363건이 밀렸고 v3는 최대 2건이었다.
 - 대가로 **순서 보장을 잃고 중복 가능성이 커졌다.** 장애 복구 속도는 여전히 폴백(폴링)의 처리량에 묶인다.
 - 평상시에는 즉시 발행이 대부분을 처리하고, 폴링은 안전망으로만 쓰는 구조다.
+
+---
+
+## v4. Outbox + CDC (Debezium)
+
+### 아이디어
+
+앱은 outbox 테이블에 **INSERT만** 한다. 발행은 앱 밖의 Debezium이 MySQL **binlog**(DB가 커밋한 변경을 순서대로 남기는 로그)를 따라 읽으며 처리한다.
+
+```
+[요청 트랜잭션]  orders INSERT + outbox_event_v4 INSERT → COMMIT  (앱이 하는 일은 여기까지)
+                         ↓  MySQL binlog
+[Kafka Connect + Debezium MySQL 커넥터]  outbox_event_v4 의 INSERT 이벤트 읽기
+                         ↓  Outbox Event Router (SMT)
+                 order.created 토픽 (key = aggregate_id, value = payload, 헤더 eventType)
+                         ↓
+                 읽은 binlog 위치를 connect_offsets 토픽에 커밋 (재시작 시 여기부터)
+```
+
+v2, v3가 DB를 조회해서(폴링) 발행 대상을 찾았다면, v4는 **DB가 어차피 쓰는 로그를 따라 읽는다**. 그래서 이렇게 바뀐다.
+- 폴링 쿼리가 없다.
+- 발행 상태를 바꾸는 UPDATE(PENDING → PUBLISHED)가 없다.
+- 커밋 순서(binlog 순서) 그대로 발행된다.
+
+### 구현
+
+v1~v3 코드는 건드리지 않고 `order/v4`, `outbox/v4`, `infra/debezium`에만 추가했다.
+
+`order/v4/OrderV4Service.kt`: outbox INSERT만 한다.
+
+```kotlin
+@Transactional
+fun create(productId: Long, quantity: Int): Order {
+    val order = orderRepository.save(Order(productId = productId, quantity = quantity))
+
+    val event = OrderCreatedEvent(order.id, order.productId, order.quantity, order.createdAt)
+    outboxEventV4Repository.save(
+        OutboxEventV4(
+            aggregateType = "ORDER",
+            aggregateId = order.id.toString(),
+            type = "OrderCreated",
+            topic = ORDER_CREATED_TOPIC,
+            payload = jsonMapper.writeValueAsString(event),
+        ),
+    )
+    return order
+}
+```
+
+`outbox/v4/OutboxEventV4.kt`: `outbox_event_v4` 테이블. `status`와 `published_at`이 없다.
+
+| 컬럼 | 쓰임 (Outbox Event Router 설정) |
+|---|---|
+| `id` | 이벤트 id. Kafka 헤더 `id` (`table.field.event.id`) |
+| `aggregate_id` | Kafka key (`table.field.event.key`). 같은 주문은 같은 파티션으로 간다 |
+| `type` | Kafka 헤더 `eventType` (`table.fields.additional.placement`) |
+| `topic` | 발행할 토픽 (`route.by.field` + `route.topic.replacement=${routedByValue}`) |
+| `payload` | Kafka value (`table.field.event.payload`) |
+| `aggregate_type`, `created_at` | 기록용 |
+
+**인프라** (`docker-compose.yml`의 `connect` 서비스): Kafka Connect 분산 모드 워커 1대. 커넥터 설정, binlog 위치, 상태를 각각 `connect_configs`, `connect_offsets`, `connect_statuses` 토픽에 저장한다.
+
+**커넥터 설정** (`infra/debezium/outbox-v4-connector.json`의 주요 항목)
+
+| 설정 | 값 | 의미 |
+|---|---|---|
+| `table.include.list` | `outbox.outbox_event_v4` | 이 테이블의 변경만 읽는다 |
+| `snapshot.mode` | `no_data` | 기존 행은 다시 보내지 않고, 등록 시점의 binlog 위치부터 읽는다 |
+| `tasks.max` | `1` | MySQL 커넥터는 binlog를 작업 하나가 읽는다 (순서 보장의 근거이자 처리량 상한) |
+| `key.converter`, `value.converter` | `StringConverter` | payload JSON 문자열을 그대로 value로 |
+| `transforms.outbox.type` | `io.debezium.transforms.outbox.EventRouter` | 변경 이벤트를 "outbox 이벤트 → 지정 토픽 메시지"로 변환 |
+| `database.connectionTimeZone` | `Asia/Seoul` | 아래 함정 참고 |
+
+**등록** (`infra/debezium/register-v4-connector.sh`, 여러 번 실행해도 됨)
+1. MySQL에 `debezium` 계정을 만들고 binlog 읽기 권한(`REPLICATION SLAVE`, `REPLICATION CLIENT` 등)을 준다.
+2. Connect REST API로 커넥터 설정을 `PUT` 한다.
+
+```bash
+docker compose up -d --build
+./infra/debezium/register-v4-connector.sh
+```
+
+**겪은 함정**: 처음 등록할 때 `The server time zone value 'KST' is unrecognized`로 실패했다. MySQL 컨테이너의 `TZ=Asia/Seoul` 때문에 서버가 타임존을 `KST`로 보고하는데, JDBC 드라이버는 이 약어를 해석하지 못한다. 커넥터에 `database.connectionTimeZone`을 명시해서 해결했다. 앱 코드에서는 없던 종류의 설정 이슈로, 인프라가 늘어나면 이런 지점도 함께 늘어난다.
+
+### 재현: 장애 시 복구
+
+- 스크립트: `scripts/repro/v4-cdc-recovery.sh`
+- 실행 로그: `docs/repro/v4-cdc-recovery.log`
+
+| 시나리오 | API | outbox | Kafka |
+|---|---|---|---|
+| 정상 (24233) | 201 | INSERT | 바로 발행 (레코드 생성까지 약 3ms) |
+| A. Kafka 네트워크 분리 20초 (24234) | 201 | INSERT | 복구 후 발행. **같은 이벤트 2건** |
+| B. Kafka Connect 컨테이너 중지 (24235~24237) | 201 | INSERT 3건 | 중지 중 0건. 재기동 후 **3건 순서대로, 중복 없음** |
+
+**A의 중복은 두 번 실행해서 두 번 다 재현됐다.** 커넥터 로그로 본 순서는 이렇다.
+
+1. 네트워크가 복구되자 버퍼에 있던 메시지가 브로커에 전달되고 ack도 받았다.
+2. 이어서 읽은 binlog 위치를 `connect_offsets`에 커밋하려 했지만, 브로커가 막 복구된 참이라 `NOT_LEADER_OR_FOLLOWER`로 재시도 중이었다.
+3. 그 사이 장애 중 그룹 멤버십을 잃었던 Connect 워커가 리밸런스를 시작하면서 작업을 멈췄다 (`Graceful stop of task outbox-v4-0 failed`).
+4. 다시 시작한 작업이 **마지막으로 커밋된 위치(이 이벤트 이전)부터** binlog를 읽어서 같은 이벤트를 한 번 더 발행했다.
+
+v2의 "발행 성공 → PUBLISHED로 바꾸기 전에 크래시"와 같은 구조다. **발행과 위치 기록이 원자적이지 않으므로 CDC도 at-least-once다.** B는 작업이 정상 종료되면서 위치를 커밋했기 때문에 중복이 없었다.
+
+B는 CDC에서 **새로 생긴 장애 지점**이다. Connect가 죽어 있는 동안 앱은 정상 응답하지만, 발행은 전부 멈춘다. binlog가 지워지지 않는 한 재기동 후 이어서 발행된다.
+
+### 부하 테스트: v2, v3와 같은 조건
+
+- 스크립트: `scripts/load/v4-backlog.sh`
+- 실행 로그: `docs/repro/v4-backlog.log`
+
+v4에는 발행 상태 컬럼이 없어서 다르게 측정했다.
+- **발행 수**: 토픽 end offset이 늘어난 양
+- **발행 지연**: 끝난 뒤 메시지별로 "Kafka 레코드 timestamp - 이벤트 `createdAt`"을 집계
+
+```bash
+RATE=200 DURATION=60s ./scripts/load/v4-backlog.sh | tee docs/repro/v4-backlog.log
+```
+
+**결과: `POST /v4/orders`에 200 req/s × 60초 = 12,000건**
+
+| 항목 | 값 |
+|---|---|
+| 발행 | 12,000건 (부하 종료와 함께 전부 발행, 소진 시간 0초) |
+| 발행 지연 (평균 / p50 / p95 / p99 / 최대) | 1.2ms / 1ms / 2ms / 2ms / 9ms |
+| 중복 key | 0 |
+| API (평균 / p99) | 1.52ms / 3.03ms |
+
+**측정 시 주의할 점**
+- 레코드 timestamp는 **Connect가 binlog 이벤트를 읽어 레코드를 만든 시각**이다. 브로커에 실제로 기록된 시각이 아니다. v3의 `published_at`은 브로커 ack 이후 시각이라 기준이 다르다. 그래서 v3와 v4의 ms 단위 차이는 정확한 비교가 아니고, "둘 다 ms 수준"으로 보는 게 맞다.
+- 5초마다 찍은 샘플에서 PENDING이 100~170건, 지연이 0.6~0.9초로 나왔지만 **측정 오차**다. 토픽 offset 조회(`kafka-get-offsets.sh`)가 JVM 기동 때문에 한 번에 약 1초 걸리고, 그동안 생성된 행(200 req/s × 약 0.5~1초)이 섞였다. 부하가 끝나자마자 0이 됐다.
+
+### 버전 비교 (200 req/s × 60초)
+
+| | v2 폴링 | v3 즉시 발행 + 폴백 | v4 CDC |
+|---|---|---|---|
+| 부하 종료 후 소진 시간 | 142초 | 0초 | 0초 |
+| 발행 지연 | 최대 137.9초 | 평균 4.5ms / 최대 13.1ms | 평균 1.2ms / 최대 9ms (측정 기준 다름) |
+| 발행 순서 | id 순서 | 보장 안 됨 | **binlog(커밋) 순서** |
+| 앱 코드 | outbox + 릴레이 | outbox + 즉시 발행 + 폴백 | **outbox INSERT만** |
+| 발행을 위한 추가 DB 작업 | 폴링 SELECT + 건별 UPDATE | 건별 UPDATE + 폴백 SELECT | **없음** (binlog 읽기) |
+| 추가 인프라 | 없음 | 없음 | Kafka Connect + Debezium, DB 계정과 권한 |
+| 중복 | 있음 | 있음 (더 잦음) | 있음 (재현됨) |
+
+### 단점
+
+#### 1. 운영할 인프라와 장애 지점이 늘어난다
+
+- Kafka Connect 클러스터, 커넥터 설정, Debezium 버전, binlog 접근 권한을 관리해야 한다.
+- 재현 B처럼 **Connect가 죽으면 앱은 멀쩡한데 발행만 전부 멈춘다.** 앱 로그나 API 지표에는 아무것도 나타나지 않으므로, 커넥터 상태(`/connectors/{name}/status`)와 지연(Debezium JMX 지표 `MilliSecondsBehindSource` 등)을 따로 모니터링해야 한다.
+- 이번에 겪은 `KST` 타임존 문제처럼 DB, 드라이버, 커넥터 사이의 설정 이슈가 생긴다.
+
+#### 2. 여전히 at-least-once
+
+재현 A에서 실제로 중복이 나왔다. 발행과 binlog 위치 커밋이 원자적이지 않아서 작업 재시작, 리밸런스, 크래시 때 마지막 커밋 위치부터 다시 읽는다. CDC라고 컨슈머 멱등성이 필요 없어지지는 않는다. Kafka Connect의 exactly-once source 지원(`exactly.once.source.support`)을 켜는 방법도 있지만, 워커와 브로커 설정 요구사항이 추가된다.
+
+#### 3. binlog 의존
+
+- **binlog 보존 기간**(`binlog_expire_logs_seconds`, 지금은 30일)보다 오래 커넥터가 멈춰 있으면, 이어 읽을 위치가 사라져 스냅샷을 다시 떠야 한다. 그 경우 이벤트가 유실되거나 대량으로 다시 발행될 수 있다.
+- binlog가 `ROW` 형식이어야 하고, DB 장애 조치(failover)나 GTID 설정 변경 때 커넥터 위치 처리를 신경 써야 한다.
+- DB의 운영 설정이 발행 파이프라인의 조건이 된다.
+
+#### 4. 처리량 상한은 커넥터 작업 하나
+
+MySQL 커넥터는 DB 하나당 작업 하나(`tasks.max=1`)가 binlog를 순서대로 읽는다. 이게 순서 보장의 근거지만, 처리량도 그 하나에 묶인다. 이번 200 req/s에서는 여유가 있었지만 상한은 측정하지 않았다. 또 binlog에는 outbox 외 테이블의 변경도 모두 섞여 있어서, 커넥터는 필터링하더라도 전부 읽어야 한다.
+
+#### 5. outbox 테이블은 여전히 커진다
+
+발행 상태 UPDATE는 없어졌지만 행은 계속 쌓인다. CDC는 binlog에 INSERT가 남기만 하면 되므로, **INSERT 직후 같은 트랜잭션에서 DELETE**하거나 주기적으로 지워도 된다(Event Router는 DELETE 이벤트를 발행 대상으로 삼지 않는다). 이번 구현은 확인용으로 행을 남겨 두었다.
+
+### 정리
+
+- v4는 앱 코드를 **outbox INSERT 하나로 줄이면서**, v3 수준의 처리량과 ms 단위 지연을 내고 **커밋 순서까지 지킨다**. 같은 부하에서 v2는 142초가 밀렸고, v3와 v4는 밀리지 않았다.
+- 대가는 **인프라와 운영 부담**이다. Connect와 Debezium이 새로운 장애 지점이 되고(죽으면 발행 전체가 멈춤), binlog 설정과 보존 기간에 의존하며, 커넥터 상태를 따로 모니터링해야 한다.
+- **중복은 여전히 생긴다**(재현됨). 어떤 방식이든 컨슈머 멱등성은 전제다.
+- 그래서 대규모 트래픽, 순서 요구, 이미 Connect를 운영하는 환경이 아니라면 v3로 충분한 경우가 많다. 순서와 처리량이 함께 필요해지는 시점이 CDC를 도입할 때다.
