@@ -6,6 +6,7 @@
 |---|---|---|
 | v1 | `POST /v1/orders` | DB 저장 + Kafka 직접 발행 (dual write) |
 | v2 | `POST /v2/orders` | Transactional Outbox + 스케줄러 폴링 릴레이 |
+| v3 | `POST /v3/orders` | Transactional Outbox + 커밋 직후 즉시 발행(AFTER_COMMIT) + 실패분 폴백 스케줄러 |
 
 ## 실행 환경
 
@@ -299,3 +300,207 @@ PUBLISHED 행이 지워지지 않고 쌓여서 테이블과 인덱스가 커진�
 - v2는 주문과 이벤트 기록을 한 트랜잭션에 묶어 **유실을 없앴다**. Kafka 장애가 API로 번지지도 않는다.
 - 대가로 **발행은 즉시가 아니라 결국에는 일어나고, 중복될 수 있다**(at-least-once).
 - 스케줄러 폴링 방식은 구현이 단순한 대신 **처리량 상한이 낮다.** 이번 측정에서는 초당 약 60건이었고, 이를 넘는 트래픽에서는 발행 지연이 계속 늘었다. 확장하려면 배치/비동기 개선, 다중 인스턴스 처리(SKIP LOCKED), 또는 CDC가 필요하다.
+
+---
+
+## v3. Outbox + 커밋 직후 즉시 발행 + 폴백 스케줄러
+
+### 아이디어
+
+v2의 outbox 저장은 그대로 두고, 발행 경로를 둘로 나눈다.
+
+- **평소**: 커밋 직후 바로 보낸다. 폴링 주기를 기다리지 않는다.
+- **즉시 발행이 실패했을 때만**: v2처럼 스케줄러가 PENDING을 주워서 보낸다.
+
+```
+[요청 트랜잭션]  orders INSERT + outbox_event_v3(PENDING) INSERT + 스프링 이벤트 발행 → COMMIT
+                         ↓ AFTER_COMMIT
+[즉시 발행, 전용 스레드 8개]  Kafka 발행 → 성공 시 PUBLISHED (published_by = IMMEDIATE)
+                             실패 / 큐 포화 / 앱 크래시 → PENDING 그대로
+                         ↓
+[폴백 스케줄러, 1초마다]  생성 후 5초 지난 PENDING → 발행 → PUBLISHED (published_by = FALLBACK)
+```
+
+이벤트 기록이 주문과 같은 트랜잭션에 있다는 점은 v2와 같다. 그래서 유실이 없다는 성질은 그대로 유지되고, 바뀌는 건 발행 시점이다.
+
+### 구현
+
+v1, v2 코드는 건드리지 않고 `order/v3`, `outbox/v3`에만 추가했다. 테이블도 `outbox_event_v3`로 분리했다. 같은 테이블을 쓰면 v2 릴레이가 v3 행까지 1초마다 집어 가서 즉시 발행과 경쟁하기 때문이다.
+
+`order/v3/OrderV3Service.kt`
+
+```kotlin
+@Transactional
+fun create(productId: Long, quantity: Int): Order {
+    val order = orderRepository.save(Order(productId = productId, quantity = quantity))
+
+    val event = OrderCreatedEvent(order.id, order.productId, order.quantity, order.createdAt)
+    val outbox = outboxEventV3Repository.save(OutboxEventV3(/* v2와 동일 */))
+
+    // 커밋되면 즉시 발행하도록 알림 -> OutboxV3ImmediatePublisher (AFTER_COMMIT)
+    eventPublisher.publishEvent(OutboxV3SavedEvent(outbox.id, outbox.topic, outbox.aggregateId, outbox.payload))
+    return order
+}
+```
+
+`outbox/v3/OutboxV3ImmediatePublisher.kt`: 즉시 발행
+
+```kotlin
+@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+fun onCommitted(event: OutboxV3SavedEvent) {
+    try {
+        executor.execute { publish(event) }          // 요청 스레드를 붙잡지 않도록 전용 스레드풀로
+    } catch (e: RejectedExecutionException) {
+        log.warn("... queue full, leave to fallback")  // 던지면 이미 커밋된 요청이 500이 된다
+    }
+}
+
+private fun publish(event: OutboxV3SavedEvent) {
+    try {
+        outboxV3KafkaSender.sendAndWait(event.topic, event.key, event.payload)
+    } catch (e: Exception) {
+        log.warn("... immediate publish failed, leave to fallback")
+        return
+    }
+    if (outboxEventV3Repository.markPublished(event.outboxId, PublishedBy.IMMEDIATE) == 0) {
+        log.warn("... already published by fallback (duplicate send)")
+    }
+}
+```
+
+- **`AFTER_COMMIT`**: 트랜잭션이 실제로 커밋됐을 때만 실행된다. 롤백되면 보내지 않으므로, v1의 "없는 주문 이벤트"(시나리오 A)가 생기지 않는다.
+- **비동기 처리**: AFTER_COMMIT 리스너는 기본적으로 요청 스레드에서 동기로 돈다. 그대로 보내면 Kafka 장애가 다시 API 응답 지연으로 번지므로(v1의 문제 3), 전용 스레드풀(8개, 큐 10,000)로 넘긴다.
+- **리스너에서 예외를 던지지 않는다**: 이미 커밋된 뒤라 예외가 나면 저장은 됐는데 응답만 500이 된다. 실패는 전부 삼키고 폴백에 맡긴다.
+- **스레드풀은 빈으로 등록하지 않는다**: `Executor` 빈을 추가하면 Spring Boot 기본 `applicationTaskExecutor` 자동 구성이 물러날 수 있어서, 컴포넌트 안에서만 쓴다.
+
+`outbox/v3/OutboxV3FallbackRelay.kt`: 폴백 스케줄러
+
+```kotlin
+@Scheduled(fixedDelayString = "\${outbox.v3.fallback.fixed-delay-ms:1000}")
+fun relay() {
+    val threshold = LocalDateTime.now().minusNanos(graceMs * 1_000_000)   // grace-ms = 5000
+    val events = outboxEventV3Repository.findTop100ByStatusAndCreatedAtBeforeOrderByIdAsc(PENDING, threshold)
+    for (event in events) {
+        try { outboxV3KafkaSender.sendAndWait(...) } catch (e: Exception) { return }   // 다음 주기에 재시도
+        outboxEventV3Repository.markPublished(event.id, PublishedBy.FALLBACK)
+    }
+}
+```
+
+- **5초 유예(grace)**: 즉시 발행이 아직 처리 중인 행을 폴백이 동시에 집어 중복으로 보내는 일을 줄인다.
+- **`markPublished`**: `WHERE status = 'PENDING'` 조건으로만 업데이트한다. 두 경로가 같은 행을 둘 다 보냈다면 나중에 온 쪽은 0건이 갱신되고 "duplicate send" 로그를 남긴다. `published_by` 컬럼으로 어느 경로가 발행했는지 남는다.
+
+설정 (`application.yaml`)
+
+```yaml
+outbox:
+  v3:
+    immediate:
+      threads: 8
+      queue-capacity: 10000
+    fallback:
+      fixed-delay-ms: 1000
+      grace-ms: 5000
+```
+
+### 재현: 장애 시 폴백으로 복구
+
+- 스크립트: `scripts/repro/v3-immediate-fallback-recovery.sh`
+- 실행 로그: `docs/repro/v3-immediate-fallback-recovery.log`
+
+v1, v2와 같은 장애(Kafka 네트워크 분리)를 냈다.
+
+| 시각 | 상황 | outbox_event_v3 | Kafka |
+|---|---|---|---|
+| 17:53:27 | 정상 상태에서 주문 (12225) | `PUBLISHED / IMMEDIATE`, 생성부터 발행까지 **8.5ms** | O |
+| 17:53:28 | 네트워크 분리 후 주문 (12226) → 201 | `PENDING` | X |
+| ~17:53:48 | 분리 20초 유지. 즉시 발행 실패 1회, 폴백 실패 2회 | `PENDING` | X |
+| 17:53:49 | 네트워크 복구 | `PENDING` | X |
+| 17:53:52 | 폴백이 발행 | **`PUBLISHED / FALLBACK`** (지연 23.8초) | **O (1건)** |
+
+즉시 발행이 실패해도 행이 PENDING으로 남아 있어서, 장애가 풀리자 폴백이 보냈다. 중복은 없었다.
+
+### 부하 테스트: v2와 같은 조건
+
+- 스크립트: `scripts/load/v3-backlog.sh` (v2 스크립트와 같은 측정에 발행 경로별 집계 추가)
+- 실행 로그: `docs/repro/v3-backlog.log`
+
+```bash
+RATE=200 DURATION=60s ./scripts/load/v3-backlog.sh | tee docs/repro/v3-backlog.log
+```
+
+**결과: `POST /v3/orders`에 200 req/s × 60초 = 12,000건**
+
+| 경과 | 생성 | 발행 | PENDING | 발행 지연 |
+|---|---|---|---|---|
+| 10초 | 2,003 | 2,001 | 2 | 0초 |
+| 30초 | 6,048 | 6,047 | 1 | 0초 |
+| 60초 (부하 종료) | 12,000 | 12,000 | 0 | 0초 |
+
+| 발행 경로 | 건수 | 평균 지연 | 최대 지연 |
+|---|---|---|---|
+| IMMEDIATE | 12,000 | 4.5ms | 13.1ms |
+| FALLBACK | 0 | - | - |
+
+**v2와 비교**
+
+| | v2 (폴링만) | v3 (즉시 발행 + 폴백) |
+|---|---|---|
+| 발행 처리량 | 초당 약 60건 (고정) | **초당 약 200건** (유입량과 같음) |
+| PENDING 최대 | 8,363 | **2** |
+| 최대 발행 지연 | 137.9초 | **13.1ms** |
+| 부하 종료 후 소진 시간 | 142초 | **0초** |
+| API 응답 (평균 / p99) | 1.48ms / 2.8ms | 1.55ms / 3.42ms |
+
+v2는 단일 스레드가 폴링 주기마다 몰아서 처리했다. v3는 커밋마다 바로 8개 스레드로 나눠 보내니 유입 속도를 그대로 따라간다. API 응답 시간에는 거의 영향이 없었다.
+
+### v2 대비 바뀐 성질
+
+| | v2 | v3 |
+|---|---|---|
+| 유실 | 없음 | 없음 (같은 outbox 구조) |
+| 정상 시 발행 지연 | 최대 폴링 주기 (1초) | 수 ms |
+| 처리량 | 릴레이 한 대의 폴링 속도에 묶임 | 즉시 발행 스레드풀 크기만큼 병렬 |
+| 발행 순서 | id 순서 유지 (실패하면 멈춤) | **보장 안 됨** |
+| 중복 가능성 | 발행 후 상태 저장 전에 크래시하는 경우 등 | 그 경우 + **즉시 발행과 폴백이 겹치는 경우** |
+
+### 단점
+
+#### 1. 장애가 길어지면 결국 폴링의 한계로 돌아간다 (추정, 미측정)
+
+부하 중에 Kafka가 죽으면 이렇게 될 것으로 본다.
+
+- 즉시 발행 스레드가 건마다 최대 10초(`delivery.timeout.ms`)씩 묶인다.
+- 스레드 8개로는 금방 감당이 안 돼 큐가 차고, 대부분 폴백으로 넘어간다.
+- 폴백은 v2와 같은 구조(1초 대기, 100건, 한 건씩 동기)라서 복구 후 쌓인 걸 초당 약 60건으로만 비운다.
+
+즉 평상시 성능은 즉시 발행이, **장애 복구 속도는 폴백이** 정한다. 폴백도 v2 단점 1번의 개선(쉬지 않고 비우기, 배치 비동기 전송, 일괄 UPDATE)이 필요하다. 이 시나리오(부하 중 장애 후 복구)는 아직 측정하지 않았다.
+
+#### 2. 중복이 v2보다 잦다
+
+- 즉시 발행이 5초(grace) 넘게 걸리면, 폴백도 같은 행을 PENDING으로 보고 보낸다.
+- 즉시 발행 경로의 "발행 성공 → `markPublished` 전 크래시"도 v2처럼 남는다.
+- `markPublished`의 `WHERE status = 'PENDING'` 조건은 DB 기록만 하나로 맞춰 줄 뿐, **Kafka에 두 번 나간 것은 막지 못한다**. 컨슈머 멱등성이 v2보다 더 중요하다.
+
+#### 3. 발행 순서가 보장되지 않는다
+
+- 8개 스레드가 병렬로 보내므로 커밋 순서와 발행 순서가 다를 수 있다.
+- 실패한 건은 5초 이상 지나 폴백으로 나가므로, 같은 aggregate의 나중 이벤트가 먼저 도착할 수 있다.
+- 지금은 주문당 `OrderCreated` 하나라 문제가 안 되지만, 같은 주문에 이벤트가 여러 개 생기면(생성 → 취소) 컨슈머가 순서를 직접 판단해야 한다. 이벤트에 버전이나 시퀀스를 실어 보내는 식이다.
+
+#### 4. 메모리 큐의 작업은 앱이 죽으면 사라진다
+
+즉시 발행 대기 큐(최대 10,000건)는 메모리에 있다. 앱이 죽으면 큐에 있던 작업은 사라지지만, 행은 DB에 PENDING으로 남으므로 유실은 아니다. 재시작 후 grace가 지나면 폴백이 보낸다. 다만 그만큼 지연이 생기고, 그 양이 많으면 1번처럼 폴백 속도에 묶인다.
+
+#### 5. v2의 다른 단점은 그대로
+
+- 폴백을 여러 인스턴스에서 돌리면 중복 발행된다 (v2 단점 2).
+- 한 건이 계속 실패하면 폴백 전체가 막힌다 (v2 단점 4).
+- outbox 테이블이 계속 커진다 (v2 단점 5).
+- 즉시 발행도 결국 같은 DB에 UPDATE를 한 번씩 더 한다.
+
+### 정리
+
+- v3는 outbox의 "유실 없음"을 유지하면서 **평상시 발행 지연을 1초에서 수 ms로, 처리량을 초당 약 60건에서 유입량 수준으로** 끌어올렸다. 같은 부하에서 v2는 8,363건이 밀렸고 v3는 최대 2건이었다.
+- 대가로 **순서 보장을 잃고 중복 가능성이 커졌다.** 장애 복구 속도는 여전히 폴백(폴링)의 처리량에 묶인다.
+- 평상시에는 즉시 발행이 대부분을 처리하고, 폴링은 안전망으로만 쓰는 구조다.
