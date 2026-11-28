@@ -1,22 +1,16 @@
-package potatowonong.outboxpattern.order
+package potatowonong.outboxpattern.order.v1
 
 import org.springframework.kafka.core.KafkaTemplate
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
+import potatowonong.outboxpattern.order.ORDER_CREATED_TOPIC
+import potatowonong.outboxpattern.order.Order
+import potatowonong.outboxpattern.order.OrderCreatedEvent
+import potatowonong.outboxpattern.order.OrderRepository
 import tools.jackson.databind.json.JsonMapper
-import java.time.LocalDateTime
-
-const val ORDER_CREATED_TOPIC = "order.created"
-
-data class OrderCreatedEvent(
-    val orderId: Long,
-    val productId: Long,
-    val quantity: Int,
-    val createdAt: LocalDateTime,
-)
 
 @Service
-class OrderService(
+class OrderV1Service(
     private val orderRepository: OrderRepository,
     private val kafkaTemplate: KafkaTemplate<String, String>,
     private val jsonMapper: JsonMapper,
