@@ -147,3 +147,7 @@ gradle-app.setting
 ### IntelliJ ###
 .idea/
 *.iml
+
+### 로컬 전용 (재현/부하 스크립트, 실습 노트) ###
+scripts/
+docs/
